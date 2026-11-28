@@ -299,3 +299,86 @@ def test_manual_google_sync_rolls_back_when_review_read_fails(approved, client, 
     with client.db_factory() as db:
         assert db.scalar(select(Review).where(
             Review.organization_id == org, Review.external_id == "must-rollback")) is None
+
+
+def test_full_owner_google_flow_is_read_only_and_offline(approved, client, monkeypatch):
+    """Exercise consent through draft approval with every Google boundary mocked."""
+    org, routes = approved
+    token_requests = []
+
+    def token_call(payload):
+        token_requests.append(dict(payload))
+        return {
+            "access_token": "synthetic-access-token",
+            "refresh_token": "synthetic-refresh-token",
+            "scope": "https://www.googleapis.com/auth/business.manage",
+        }
+
+    monkeypatch.setattr(routes, "_token_call", token_call)
+    state = _start(client, org)
+    callback = client.get(
+        f"/api/organizations/{org}/google/callback",
+        params={"state": state, "code": "synthetic-code"},
+        follow_redirects=False,
+    )
+    assert callback.status_code == 303
+
+    monkeypatch.setattr(routes, "discover_accounts",
+                        lambda _: [type("A", (), {"name": "accounts/100"})()])
+    monkeypatch.setattr(routes, "discover_locations",
+                        lambda *_: [type("L", (), {
+                            "name": "locations/200", "title": "Verified test location",
+                            "review_parent": "accounts/100/locations/200",
+                        })()])
+    accounts = client.get(f"/api/organizations/{org}/google/accounts")
+    locations = client.get(f"/api/organizations/{org}/google/accounts/100/locations")
+    assert accounts.status_code == locations.status_code == 200
+    assert accounts.json() == {"accounts": [{"name": "accounts/100"}]}
+    assert locations.json() == {"locations": [{"name": "locations/200",
+                                                "title": "Verified test location"}]}
+
+    selected = client.post(
+        f"/api/organizations/{org}/google/select-location",
+        json={"account_name": "accounts/100", "location_name": "locations/200"},
+        headers=csrf(client),
+    )
+    assert selected.status_code == 200, selected.text
+    location_id = selected.json()["location_id"]
+
+    def prepare(db, org_id, loc_id, access_token):
+        _, created = ingest(db, org_id, loc_id, "e2e-google-review", "rev-1", "Harika", 5)
+        return {"read": 1, "drafts_created_or_refreshed": int(created),
+                "google_replies_published": 0}
+
+    monkeypatch.setattr(routes, "prepare_review_drafts", prepare)
+    synced = client.post(f"/api/organizations/{org}/google/sync/{location_id}",
+                         headers=csrf(client))
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["google_replies_published"] == 0
+
+    reviews = client.get(f"/api/organizations/{org}/reviews")
+    real_review = next(item for item in reviews.json()
+                       if item["source"] == "GOOGLE_BUSINESS_PROFILE"
+                       and item["content"] == "Harika")
+    assert real_review["source"] == "GOOGLE_BUSINESS_PROFILE"
+    approved_reply = client.post(
+        f"/api/organizations/{org}/reviews/{real_review['id']}/approve",
+        headers=csrf(client),
+    )
+    assert approved_reply.status_code == 200
+    publish = client.post(
+        f"/api/organizations/{org}/reviews/{real_review['id']}/publish",
+        headers=csrf(client),
+        json={"confirm": True, "idempotency_key": "offline-google-e2e-key"},
+    )
+    assert publish.status_code == 409
+
+    assert [item["grant_type"] for item in token_requests] == [
+        "authorization_code", "refresh_token", "refresh_token",
+        "refresh_token", "refresh_token"]
+    with client.db_factory() as db:
+        connection = db.get(GoogleConnection, org)
+        assert connection is not None and connection.revoked_at is None
+        assert "synthetic-refresh-token" not in connection.refresh_ciphertext
+        saved = db.scalar(select(Review).where(Review.external_id == "e2e-google-review"))
+        assert saved.status == "approved"
