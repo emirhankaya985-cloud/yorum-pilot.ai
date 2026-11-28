@@ -1,13 +1,137 @@
 """Headless cron logic: DB-backed locks, owner-only reports and no blind resend."""
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import select
+from fastapi import HTTPException
+from types import SimpleNamespace
+import app.autonomous as autonomous
 from app.autonomous import run_once, slot_key, next_nominal, daily_counts, record_org, digest_business_day
-from app.models import AutonomousRun, AutonomousDigest, AutonomousOrgRun, Location, Membership
+from app.ingestion import ingest
+from app.models import (AutonomousRun, AutonomousDigest, AutonomousOrgRun,
+                        AutonomousSyncBlock, GoogleConnection, Location,
+                        Membership, Review)
 from .conftest import signup
 from .test_telegram_bot import activate, link
 
 
 TIME = datetime(2026, 11, 2, 20, 59, tzinfo=timezone.utc)
+
+
+def _connect_google(client, org, *, second_location=False):
+    with client.db_factory() as db:
+        member = db.scalar(select(Membership).where(Membership.organization_id == org))
+        db.add(GoogleConnection(organization_id=org, user_id=member.user_id,
+                                refresh_ciphertext="synthetic-ciphertext", updated_at=TIME))
+        locations = db.scalars(select(Location).where(Location.organization_id == org)).all()
+        location = locations[0]
+        location.is_demo = False
+        location.google_resource_name = "accounts/1/locations/2"
+        if second_location:
+            other = Location(organization_id=org, name="Second verified location",
+                             google_resource_name="accounts/1/locations/3", is_demo=False)
+            db.add(other)
+        db.commit()
+    return location.id
+
+
+def _mock_google_owner(monkeypatch, resources):
+    monkeypatch.setenv("GOOGLE_BUSINESS_API_APPROVED", "true")
+    monkeypatch.setattr(autonomous, "_access", lambda db, conn, org_id: "synthetic-access-token")
+    monkeypatch.setattr(autonomous, "discover_accounts",
+                        lambda token: [SimpleNamespace(name="accounts/1")])
+    monkeypatch.setattr(autonomous, "discover_locations",
+                        lambda token, account: [SimpleNamespace(review_parent=r) for r in resources])
+
+
+def test_google_sync_imports_verified_reviews_and_clears_stale_grant_block(client, monkeypatch):
+    org = signup(client)
+    location_id = _connect_google(client, org)
+    _mock_google_owner(monkeypatch, ["accounts/1/locations/2"])
+    with client.db_factory() as db:
+        db.add(AutonomousSyncBlock(organization_id=org,
+                                   grant_version="older-grant-version",
+                                   reason_code="GOOGLE_PERMISSION_REVOKED"))
+        db.commit()
+
+    def prepare(db, org_id, loc_id, token):
+        _, created = ingest(db, org_id, loc_id, "google-review-1", "revision-1", "Harika", 5)
+        return {"read": 1, "drafts_created_or_refreshed": int(created)}
+
+    monkeypatch.setattr(autonomous, "prepare_review_drafts", prepare)
+    counts, status, code = autonomous.google_sync(client.db_factory, "sync:success")
+
+    assert (counts, status, code) == ({"read": 1, "new": 1, "updated": 0}, "success", None)
+    with client.db_factory() as db:
+        assert db.get(AutonomousSyncBlock, org) is None
+        row = db.get(AutonomousOrgRun, f"sync:success:{org}")
+        assert (row.status, row.read_count, row.new_count, row.updated_count) == ("success", 1, 1, 0)
+        review = db.scalar(select(Review).where(Review.organization_id == org))
+        assert review is not None and review.location_id == location_id
+
+
+def test_google_sync_persists_permission_denial_and_skips_unchanged_grant(client, monkeypatch):
+    org = signup(client)
+    _connect_google(client, org)
+    _mock_google_owner(monkeypatch, ["accounts/1/locations/2"])
+    attempts = []
+
+    def denied(*_):
+        attempts.append(1)
+        raise HTTPException(403, "owner permission removed")
+
+    monkeypatch.setattr(autonomous, "_access", denied)
+    first = autonomous.google_sync(client.db_factory, "sync:denied-1")
+    second = autonomous.google_sync(client.db_factory, "sync:denied-2")
+
+    assert first == ({"read": 0, "new": 0, "updated": 0}, "blocked", "GOOGLE_PERMISSION_REVOKED")
+    assert second == first
+    assert attempts == [1]
+    with client.db_factory() as db:
+        block = db.get(AutonomousSyncBlock, org)
+        assert block.reason_code == "GOOGLE_PERMISSION_REVOKED"
+        assert db.get(AutonomousOrgRun, f"sync:denied-2:{org}").status == "blocked"
+
+
+def test_google_sync_classifies_quota_without_permanently_blocking_grant(client, monkeypatch):
+    org = signup(client)
+    _connect_google(client, org)
+    _mock_google_owner(monkeypatch, ["accounts/1/locations/2"])
+
+    def quota(_token):
+        raise autonomous.GoogleReviewAccessError("Google review read rejected (HTTP 429)")
+
+    monkeypatch.setattr(autonomous, "discover_accounts", quota)
+    result = autonomous.google_sync(client.db_factory, "sync:quota")
+
+    assert result == ({"read": 0, "new": 0, "updated": 0}, "blocked", "GOOGLE_QUOTA_LIMIT")
+    with client.db_factory() as db:
+        assert db.get(AutonomousSyncBlock, org) is None
+        assert db.get(AutonomousOrgRun, f"sync:quota:{org}").error_code == "GOOGLE_QUOTA_LIMIT"
+
+
+def test_google_sync_rolls_back_all_locations_when_a_later_read_fails(client, monkeypatch):
+    org = signup(client)
+    first_location_id = _connect_google(client, org, second_location=True)
+    resources = ["accounts/1/locations/2", "accounts/1/locations/3"]
+    _mock_google_owner(monkeypatch, resources)
+    calls = []
+
+    def prepare(db, org_id, loc_id, token):
+        calls.append(loc_id)
+        if len(calls) == 1:
+            ingest(db, org_id, loc_id, "partial-review", "revision-1", "Harika", 5)
+            return {"read": 1, "drafts_created_or_refreshed": 1}
+        raise autonomous.GoogleReviewAccessError("Google review read transport unavailable")
+
+    monkeypatch.setattr(autonomous, "prepare_review_drafts", prepare)
+    result = autonomous.google_sync(client.db_factory, "sync:partial")
+
+    assert result == ({"read": 0, "new": 0, "updated": 0}, "blocked", "GOOGLE_PROVIDER_UNAVAILABLE")
+    assert len(calls) == 2 and first_location_id in calls
+    with client.db_factory() as db:
+        assert db.scalar(select(Review).where(
+            Review.organization_id == org, Review.external_id == "partial-review")) is None
+        row = db.get(AutonomousOrgRun, f"sync:partial:{org}")
+        assert row.status == "blocked" and row.error_code == "GOOGLE_PROVIDER_UNAVAILABLE"
 
 
 def test_hourly_sync_ledger_survives_new_sessions_and_deduplicates(client):
@@ -144,7 +268,7 @@ def test_delayed_daily_schedule_uses_yesterdays_slot_and_real_lease(client):
     assert slot_key("digest", late) == "digest:20261104"
     assert digest_business_day(datetime(2026, 11, 3, 21, 59, tzinfo=timezone.utc)) == anchor
 
-    org = signup(client)
+    signup(client)
     calls = []
     async def sender(method, payload):
         calls.append(1)
