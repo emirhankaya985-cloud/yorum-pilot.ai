@@ -5,7 +5,9 @@ from cryptography.fernet import Fernet
 import pytest
 from sqlalchemy import select
 
-from app.models import GoogleConnection, GoogleOAuthAttempt, Location
+from app.ingestion import ingest
+from app.google_reviews import GoogleReviewAccessError
+from app.models import GoogleConnection, GoogleOAuthAttempt, Location, Membership, Review
 from .conftest import signup, csrf
 
 
@@ -44,6 +46,29 @@ def test_google_oauth_not_enabled_without_external_approval(client):
                            headers=csrf(client))
     assert response.status_code == 503
     assert not response.text.find("token=") >= 0
+
+
+def test_google_oauth_start_fails_closed_when_client_secret_is_missing(approved, client, monkeypatch):
+    org, _ = approved
+    monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_SECRET")
+
+    response = client.post(f"/api/organizations/{org}/google/start", headers=csrf(client))
+
+    assert response.status_code == 503
+    with client.db_factory() as db:
+        assert db.scalar(select(GoogleOAuthAttempt)) is None
+
+
+def test_google_oauth_start_fails_closed_on_invalid_vault_key(approved, client, monkeypatch):
+    org, _ = approved
+    monkeypatch.setenv("GOOGLE_TOKEN_ENCRYPTION_KEY", "not-a-fernet-key")
+
+    response = client.post(f"/api/organizations/{org}/google/start", headers=csrf(client))
+
+    assert response.status_code == 503
+    assert "encryption is not configured" in response.text
+    with client.db_factory() as db:
+        assert db.scalar(select(GoogleOAuthAttempt)) is None
 
 
 def test_one_time_oauth_encrypted_refresh_and_safe_redirect(approved, client, monkeypatch):
@@ -146,8 +171,8 @@ def test_demo_not_touched_and_no_unverified_location_mapping(approved, client, m
     assert dup.status_code == 200 and dup.json()["location_id"] == location_id
     with client.db_factory() as db:
         entries = db.scalars(select(Location).where(Location.organization_id==org)).all()
-        assert sum(l.is_demo for l in entries) == 1
-        assert sum(not l.is_demo for l in entries) == 1
+        assert sum(location.is_demo for location in entries) == 1
+        assert sum(not location.is_demo for location in entries) == 1
 
 
 def test_revoked_refresh_token_is_removed_from_database(approved, client, monkeypatch):
@@ -205,3 +230,72 @@ def test_real_review_cannot_be_simulated_as_google_publication(client):
     with client.db_factory() as db:
         saved=db.get(Review,review_id)
         assert saved.status=="approved"
+
+
+def _connect_location(client, org, routes):
+    with client.db_factory() as db:
+        member = db.scalar(select(Membership).where(Membership.organization_id == org))
+        location = db.scalar(select(Location).where(Location.organization_id == org))
+        location.is_demo = False
+        location.google_resource_name = "accounts/100/locations/200"
+        db.add(GoogleConnection(
+            organization_id=org, user_id=member.user_id,
+            refresh_ciphertext=routes._vault().encrypt(b"synthetic-refresh-token").decode(),
+        ))
+        db.commit()
+        return location.id
+
+
+def _mock_google_access(routes, monkeypatch):
+    monkeypatch.setattr(routes, "_token_call", lambda _: {
+        "access_token": "synthetic-access-token",
+        "scope": "https://www.googleapis.com/auth/business.manage",
+    })
+    monkeypatch.setattr(routes, "discover_accounts",
+                        lambda _: [type("A", (), {"name": "accounts/100"})()])
+    monkeypatch.setattr(routes, "discover_locations",
+                        lambda *_: [type("L", (), {
+                            "name": "locations/200", "title": "Verified location",
+                            "review_parent": "accounts/100/locations/200",
+                        })()])
+
+
+def test_manual_google_sync_revalidates_owner_and_commits_review(approved, client, monkeypatch):
+    org, routes = approved
+    location_id = _connect_location(client, org, routes)
+    _mock_google_access(routes, monkeypatch)
+
+    def prepare(db, org_id, loc_id, token):
+        _, created = ingest(db, org_id, loc_id, "manual-google-review", "rev-1", "Harika", 5)
+        return {"read": 1, "drafts_created_or_refreshed": int(created),
+                "google_replies_published": 0}
+
+    monkeypatch.setattr(routes, "prepare_review_drafts", prepare)
+    response = client.post(
+        f"/api/organizations/{org}/google/sync/{location_id}", headers=csrf(client))
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"read": 1, "drafts_created_or_refreshed": 1,
+                               "google_replies_published": 0}
+    with client.db_factory() as db:
+        review = db.scalar(select(Review).where(Review.external_id == "manual-google-review"))
+        assert review is not None and review.location_id == location_id
+
+
+def test_manual_google_sync_rolls_back_when_review_read_fails(approved, client, monkeypatch):
+    org, routes = approved
+    location_id = _connect_location(client, org, routes)
+    _mock_google_access(routes, monkeypatch)
+
+    def partial_then_fail(db, org_id, loc_id, token):
+        ingest(db, org_id, loc_id, "must-rollback", "rev-1", "Harika", 5)
+        raise GoogleReviewAccessError("Google review read transport unavailable")
+
+    monkeypatch.setattr(routes, "prepare_review_drafts", partial_then_fail)
+    response = client.post(
+        f"/api/organizations/{org}/google/sync/{location_id}", headers=csrf(client))
+
+    assert response.status_code == 424
+    with client.db_factory() as db:
+        assert db.scalar(select(Review).where(
+            Review.organization_id == org, Review.external_id == "must-rollback")) is None
